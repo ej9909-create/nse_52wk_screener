@@ -12,13 +12,16 @@ TOTP secret, so no manual step. Requires these env vars (GitHub secrets):
 
     python update_price_bands.py
 
-NOTE: needs valid Angel creds to run — untested until the secrets are added.
+If Angel can't be used, the bands come from NSE's own daily list instead (free, no
+login). Yahoo isn't an option here: it doesn't publish circuit limits.
 """
 
+import io
 import os
 import sys
 import time
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -30,6 +33,9 @@ FO_PATH = "data/fo_stocks.csv"
 OUT_PATH = "data/price_bands.csv"
 SCRIP_MASTER = ("https://margincalculator.angelbroking.com/OpenAPI_File/"
                 "files/OpenAPIScripMaster.json")
+
+NSE_BANDS = "https://nsearchives.nseindia.com/content/equities/sec_list.csv"
+NSE_SERIES = ["EQ", "BE", "BZ"]   # cash-market series, preferred first
 
 STANDARD_BANDS = [2, 5, 10, 20]
 FULL_BATCH = 50          # SmartAPI FULL-quote token limit per request
@@ -123,35 +129,76 @@ def fetch_bands(obj, sym_token: dict[str, str]) -> dict[str, int]:
     return bands
 
 
-def main():
-    target = non_fno_symbols()
-    print(f"{len(target)} non-F&O symbols to price")
+def angel_bands(target: set[str]) -> tuple[dict[str, int], str]:
+    """({symbol: band}, as-of date). Exits if Angel can't supply enough bands."""
     obj = login()
     sym_token = token_map(target)
     print(f"mapped {len(sym_token)} symbols to Angel tokens")
     if not sym_token:
-        print("ERROR: no tokens mapped; aborting without overwrite", file=sys.stderr)
+        print("ERROR: no tokens mapped", file=sys.stderr)
         sys.exit(4)
 
     bands = fetch_bands(obj, sym_token)
     frac = len(bands) / max(1, len(sym_token))
     print(f"got bands for {len(bands)}/{len(sym_token)} ({frac:.0%})")
     if frac < MIN_SUCCESS_FRAC:
-        print("ERROR: too few bands; keeping yesterday's file", file=sys.stderr)
+        print("ERROR: too few bands", file=sys.stderr)
         sys.exit(5)
+    try:
+        obj.terminateSession(_env("ANGEL_CLIENT_CODE"))
+    except Exception:
+        pass
+    return bands, datetime.now(IST).strftime("%Y-%m-%d")
 
-    as_of = datetime.now(IST).strftime("%Y-%m-%d")
+
+def nse_bands(target: set[str]) -> tuple[dict[str, int], str]:
+    """Same shape as angel_bands, from NSE's list, dated by when NSE published it."""
+    r = requests.get(NSE_BANDS, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    as_of = parsedate_to_datetime(r.headers["Last-Modified"]).astimezone(IST)
+    df = pd.read_csv(io.StringIO(r.content.decode("utf-8-sig")), dtype=str,
+                     keep_default_na=False)
+    df.columns = [c.strip() for c in df.columns]
+    df["Symbol"] = df["Symbol"].str.strip().str.upper()
+    df["rank"] = df["Series"].str.strip().map({x: i for i, x in enumerate(NSE_SERIES)})
+    df = df[df["Symbol"].isin(target) & df["rank"].notna()]
+    df = df.sort_values("rank").drop_duplicates("Symbol")
+    df["Band"] = pd.to_numeric(df["Band"], errors="coerce")   # "No Band" -> dropped
+    df = df.dropna(subset=["Band"])
+    if len(df) < MIN_SUCCESS_FRAC * len(target):
+        raise ValueError(f"only {len(df)} of {len(target)} symbols in NSE's list")
+    return dict(zip(df["Symbol"], df["Band"].astype(int))), as_of.strftime("%Y-%m-%d")
+
+
+def saved_as_of() -> str:
+    try:
+        return str(pd.read_csv(OUT_PATH)["AsOf"].dropna().iloc[0])
+    except Exception:
+        return ""
+
+
+def main():
+    target = non_fno_symbols()
+    print(f"{len(target)} non-F&O symbols to price")
+    source = "Angel"
+    try:
+        bands, as_of = angel_bands(target)
+    except (Exception, SystemExit) as e:   # the Angel helpers exit when they give up
+        # type only: the text can hold request details
+        print(f"Angel unavailable ({type(e).__name__}); using NSE's list")
+        source = "NSE"
+        bands, as_of = nse_bands(target)
+        if as_of < saved_as_of():
+            print(f"NSE's list ({as_of}) is older than the saved bands; keeping those")
+            return
+
     out = pd.DataFrame(
         [{"Symbol": s, "Band": b, "AsOf": as_of} for s, b in sorted(bands.items())]
     )
     out.to_csv(OUT_PATH, index=False)
     n20 = int((out["Band"] == 20).sum())
-    print(f"Wrote {len(out)} bands to {OUT_PATH} (as of {as_of}); {n20} at 20%")
-
-    try:
-        obj.terminateSession(_env("ANGEL_CLIENT_CODE"))
-    except Exception:
-        pass
+    print(f"Wrote {len(out)} bands from {source} to {OUT_PATH} (as of {as_of}); "
+          f"{n20} at 20%")
 
 
 if __name__ == "__main__":

@@ -63,7 +63,8 @@ python update_fo_list.py     # rewrites data/fo_stocks.csv; then git add/commit/
 The **Band = 20%** filter reads `data/price_bands.csv`, produced nightly by
 `.github/workflows/update-bands.yml` via Angel One SmartAPI (exact upper/lower
 circuit per symbol — an authenticated API, so it runs from GitHub's cloud, no Mac,
-no NSE IP-block). Until it's configured the band filter shows "pending".
+no NSE IP-block). If Angel can't be reached, the job uses NSE's own daily band list
+instead (free, no login). Until it's configured the band filter shows "pending".
 
 To turn it on, add these **repo secrets** (Settings ▸ Secrets and variables ▸ Actions):
 
