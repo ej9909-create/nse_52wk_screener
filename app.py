@@ -20,7 +20,7 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 
 import importlib
 import io
-from datetime import datetime
+from datetime import datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -130,14 +130,15 @@ def _gh_headers():
             "X-GitHub-Api-Version": "2022-11-28"}
 
 
-def _gh_newest_run():
-    """(id, status, conclusion) of the newest update-daily run, or None."""
+def _gh_newest_run(status: str | None = None):
+    """(id, status, conclusion, started) of the newest update-daily run, or None.
+    `status` narrows it, e.g. "success" for the newest successful run."""
     h = _gh_headers()
     if not h:
         return None
     import requests
     url = (f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}/actions/"
-           f"workflows/{GH_WORKFLOW}/runs?per_page=1")
+           f"workflows/{GH_WORKFLOW}/runs?per_page=1" + (f"&status={status}" if status else ""))
     try:
         r = requests.get(url, headers=h, timeout=20)
         runs = r.json().get("workflow_runs", []) if r.ok else []
@@ -146,7 +147,8 @@ def _gh_newest_run():
     if not runs:
         return None
     w = runs[0]
-    return w["id"], w["status"], w.get("conclusion")
+    started = datetime.fromisoformat(w["created_at"].replace("Z", "+00:00"))
+    return w["id"], w["status"], w.get("conclusion"), started.astimezone(IST)
 
 
 def _gh_dispatch():
@@ -194,8 +196,22 @@ def _fetch_remote_csv():
     return None
 
 
-def _run_fetch_fallback():
-    """Dispatch the Angel same-day job, wait for it, then load the fresh data."""
+def _last_market_event(now: datetime) -> datetime:
+    """The latest weekday market open (9:15) or close (15:30) before `now`. Prices
+    fetched since then are still current, or close to it. Ignores holidays."""
+    day = now.date()
+    while True:
+        if day.weekday() < 5:
+            for t in (dtime(15, 30), dtime(9, 15)):
+                event = datetime.combine(day, t, IST)
+                if event <= now:
+                    return event
+        day -= timedelta(days=1)
+
+
+def _fetch_clicked():
+    """Start a fetch, or ask first if one has already succeeded."""
+    st.session_state.pop("confirm_fetch", None)
     if _gh_headers() is None:
         st.warning(
             "To enable the live fetch, add a **gh_token** secret — a GitHub "
@@ -203,32 +219,65 @@ def _run_fetch_fallback():
             "under Manage app ▸ Settings ▸ Secrets. Until then use **Reload "
             "snapshot**, or run *update-daily* from the repo's Actions tab.")
         return
+    newest = _gh_newest_run()
+    if newest and newest[1] != "completed":
+        _follow_fetch(newest[0], "A fetch is already running")
+        return
+    done = _gh_newest_run("success")
+    if done and done[3] >= _last_market_event(datetime.now(IST)):
+        st.session_state.confirm_fetch = done[3]
+        return
+    _start_fetch(newest)
+
+
+def _confirm_fetch():
+    """Ask whether to re-run a fetch that has already succeeded."""
+    when = st.session_state.confirm_fetch
+    st.warning(
+        f"Prices were already fetched on **{when:%d %b at %I:%M %p}**. Click "
+        "**Reload snapshot** to see them. Run it again only if the latest prices "
+        "are still missing. It can take up to 3 minutes.")
+    yes, no = st.columns(2)
+    if yes.button("Fetch again", use_container_width=True):
+        del st.session_state.confirm_fetch
+        _start_fetch(_gh_newest_run())
+    elif no.button("Cancel", use_container_width=True):
+        del st.session_state.confirm_fetch
+        st.rerun()
+
+
+def _start_fetch(before):
+    """Dispatch the daily price job, then follow it. `before`: newest run so far."""
     import time
-    before = _gh_newest_run()
     ok, msg = _gh_dispatch()
     if not ok:
         st.error(f"Couldn't start the refresh job: {msg}")
         return
-    with st.status("Fetching today's prices from Angel…", expanded=True) as status:
-        new_id = None
+    with st.spinner("Starting the fetch. It can take up to 3 minutes."):
         for _ in range(24):                     # ~2 min for the run to register
             cur = _gh_newest_run()
             if cur and (before is None or cur[0] != before[0]):
-                new_id = cur[0]
                 break
             time.sleep(5)
-        if new_id is None:
-            status.update(state="error", label="Job dispatched but hasn't "
-                          "registered yet — wait a minute, then click Reload snapshot.")
+        else:
+            st.error("The job was started but hasn't registered yet. Wait a minute, "
+                     "then click Reload snapshot.")
             return
+    _follow_fetch(cur[0], "Fetching the latest prices")
+
+
+def _follow_fetch(run_id: int, label: str):
+    """Wait for a run to finish, then load its data."""
+    import time
+    with st.status(f"{label}…", expanded=True) as status:
+        st.write("This can take up to 3 minutes. Please keep this page open.")
         concl = None
         for i in range(72):                     # ~6 min to complete
             cur = _gh_newest_run()
-            if cur and cur[0] == new_id and cur[1] == "completed":
+            if cur and cur[0] == run_id and cur[1] == "completed":
                 concl = cur[2]
                 break
-            status.update(label=f"Fetching today's prices from Angel… "
-                          f"({(i + 1) * 5}s)")
+            status.update(label=f"{label}… ({i * 5}s)")
             time.sleep(5)
         if concl == "success":
             status.update(state="complete", label="Data updated ✓ — loading fresh "
@@ -567,9 +616,12 @@ with st.sidebar:
         st.rerun()
 
     if st.button("🔄 Fetch today's prices", use_container_width=True,
-                 help="Run the Angel same-day job now, then load its result. Use if "
-                      "the data is still stale after market close."):
-        _run_fetch_fallback()
+                 help="Run the daily price job now, then load its result. Use if the "
+                      "data is still stale after market close. Can take up to "
+                      "3 minutes."):
+        _fetch_clicked()
+    if "confirm_fetch" in st.session_state:
+        _confirm_fetch()
 
     st.caption("Data refreshes automatically after market close. If it looks stale: "
                "**Reload snapshot** pulls the latest committed data; **Fetch today's "

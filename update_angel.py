@@ -46,7 +46,7 @@ def _env(name: str) -> str:
     return v
 
 
-def login(waits=(30, 60)):
+def login(waits=(10,)):   # short: update-daily falls back to Yahoo
     """Log in, retrying connection trouble after each wait (seconds). Rejected
     credentials exit at once, so a bad PIN is never retried into a lockout."""
     for attempt in range(1, len(waits) + 2):
