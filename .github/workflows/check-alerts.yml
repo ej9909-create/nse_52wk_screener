@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read         # to see whether the previous runs failed
 
 concurrency:
   group: check-alerts   # never overlap, so an alert can't fire twice
@@ -46,3 +47,28 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python check_alerts.py ${{ inputs.test && '--test' || '' }}
+
+      # Runs every 5 minutes, so warn once per outage: on the second failure in a
+      # row. Warns anyway if the history can't be read.
+      - name: Warn on Telegram if checks keep failing
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          TEXT: |-
+            ⚠️ Price alerts: the last 2 checks failed, so alerts may not fire. You won't get another warning until a check succeeds.
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          past=$(gh run list -R "$GITHUB_REPOSITORY" --workflow check-alerts.yml \
+                   --limit 20 --json databaseId,conclusion \
+                   -q '[.[] | select(.databaseId != '"$GITHUB_RUN_ID"' and (.conclusion == "success" or .conclusion == "failure")) | .conclusion][:2] | join(",")' \
+                 || echo unknown)
+          echo "previous runs: $past"
+          case "$past" in
+            success*|failure,failure|"") echo "no warning needed"; exit 0 ;;
+          esac
+          curl -sS --fail -o /dev/null --max-time 20 --retry 2 \
+            "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=$TEXT"

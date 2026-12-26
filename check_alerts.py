@@ -18,7 +18,6 @@ SUPABASE_SERVICE_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 import html
 import os
 import sys
-import time
 from datetime import datetime, time as dtime, timezone
 
 import requests
@@ -28,7 +27,7 @@ import update_angel as angel
 IST = angel.IST
 # A little past the 15:30 close, so a delayed last run still counts.
 OPEN, CLOSE = dtime(9, 15), dtime(15, 45)
-LOGIN_TRIES = 3
+LOGIN_WAITS = (10, 10)   # short: the next run is only 5 minutes away
 
 
 def market_window(now) -> bool:
@@ -81,17 +80,6 @@ def send_telegram(text: str) -> None:
               "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=20)
     if not r.ok:
         raise RuntimeError(f"Telegram HTTP {r.status_code}")
-
-
-def login():
-    for attempt in range(1, LOGIN_TRIES + 1):
-        try:
-            return angel.login()
-        except Exception as e:   # network trouble; a rejected login exits instead
-            print(f"Angel login attempt {attempt} failed: {type(e).__name__}")
-            if attempt == LOGIN_TRIES:
-                raise SystemExit(3) from None
-            time.sleep(10)
 
 
 def tokens_for(alerts: list[dict]) -> dict[str, str]:
@@ -153,7 +141,7 @@ def main():
         return
     for a in alerts:
         a["symbol"] = str(a["symbol"]).strip().upper()
-    obj = login()
+    obj = angel.login(LOGIN_WAITS)
     tokens = tokens_for(alerts)
     quotes = angel.fetch_quotes(obj, tokens, "") if tokens else {}
     checked, fired, failed = process(alerts, quotes, now)

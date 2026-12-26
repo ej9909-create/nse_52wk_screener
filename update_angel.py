@@ -46,7 +46,21 @@ def _env(name: str) -> str:
     return v
 
 
-def login():
+def login(waits=(30, 60)):
+    """Log in, retrying connection trouble after each wait (seconds). Rejected
+    credentials exit at once, so a bad PIN is never retried into a lockout."""
+    for attempt in range(1, len(waits) + 2):
+        try:
+            return _login_once()
+        except Exception as e:   # type only: the text can hold request details
+            print(f"Angel login attempt {attempt}/{len(waits) + 1} failed: "
+                  f"{type(e).__name__}", file=sys.stderr, flush=True)
+            if attempt > len(waits):
+                sys.exit(3)
+            time.sleep(waits[attempt - 1])
+
+
+def _login_once():
     from SmartApi import SmartConnect
     import pyotp
     obj = SmartConnect(api_key=_env("ANGEL_API_KEY"))

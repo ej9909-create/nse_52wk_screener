@@ -6,9 +6,8 @@ name: update-daily
 # Commits data/screener_snapshot.csv. Needs the ANGEL_* repo secrets.
 
 on:
-  # Triggered by the always-on GCP VM's systemd timer (Mon-Fri 16:05 IST) via
-  # vm/trigger_daily.py — GitHub's own scheduled cron dropped runs too often to
-  # rely on, so the schedule: block was removed. This stays dispatch-only.
+  # Started by cron-job.org (Mon-Fri 16:05 IST, see README). GitHub's own
+  # scheduled cron dropped runs too often to rely on, so there is no schedule:.
   workflow_dispatch: {}
 
 permissions:
@@ -61,3 +60,17 @@ jobs:
             git push
             echo "committed same-day snapshot"
           fi
+
+      - name: Warn on Telegram if the update failed
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEXT: |-
+            ⚠️ NSE screener: the daily price update failed, so the app still shows older prices.
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -sS --fail -o /dev/null --max-time 20 --retry 2 \
+            "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=$TEXT"
