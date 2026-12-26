@@ -36,7 +36,6 @@ importlib.reload(nse_screener)
 screener = nse_screener
 
 import alerts_db  # Supabase-backed price alerts (degrades gracefully if unset)
-import options_db  # Supabase-backed live options-flow scan (degrades gracefully)
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -253,7 +252,7 @@ def to_excel_bytes(df: pd.DataFrame) -> bytes:
 
 
 # ----------------------------------------------------------------------------
-# Price-alert UI (writes to Supabase; shared with the alerter on the GCP VM)
+# Price-alert UI (writes to Supabase; read by the check-alerts GitHub job)
 # ----------------------------------------------------------------------------
 def _snap_price_map(snap: pd.DataFrame) -> dict[str, tuple[float | None, float | None]]:
     """Map {Symbol: (last_close, all_time_high)} from the snapshot."""
@@ -309,8 +308,8 @@ def _alert_form(symbol: str, snap_close: float, high52: float | None, *, key_pre
 
     st.caption("Defaults: **Above** = 52-week high (breakout), **Below** = 5% under "
                "the current price. Tick either side, adjust, and add.")
-    st.caption("⚡ The alert triggers on **real-time** price — the ₹ shown above is "
-               "just a ~15 min delayed reference for picking levels.")
+    st.caption("⏱ Live prices are checked about every 5 minutes in market hours. The "
+               "₹ shown above is a ~15 min delayed reference for picking levels.")
     note = st.text_input("Note (optional)", key=f"{key_prefix}_note",
                          placeholder="e.g. breakout watch")
 
@@ -363,10 +362,10 @@ def _maybe_open_alert_dialog(event, results: pd.DataFrame):
 
 def _render_alerts_tab(snap: pd.DataFrame):
     st.subheader("🔔 Price Alerts")
-    st.caption("⚡ Alerts are evaluated on **real-time** prices by the always-on "
-               "alerter and pushed to Telegram the instant a level is crossed. "
-               "Prices shown on this page are ~15 min delayed (reference only) — "
-               "the alerts themselves are not.")
+    st.caption("⏱ Alerts are checked **about every 5 minutes** during market hours and "
+               "sent to Telegram, so they can arrive a few minutes after a level is "
+               "crossed. A brief spike between two checks can be missed. Prices "
+               "shown on this page are ~15 min delayed (reference only).")
     st.caption("🎯 Each alert fires **once**, then retires (shown as *triggered*) — "
                "no repeat pings. Hit **Re-arm** to watch it again.")
 
@@ -405,7 +404,7 @@ def _render_alerts_tab(snap: pd.DataFrame):
 
     st.markdown(f"##### Your alerts ({len(alerts)})")
     st.caption("Current = ~15 min delayed reference; your set levels are the other "
-               "columns. ⚡ Alerts fire on real-time prices, not this delayed value.")
+               "columns. Alerts use live prices, not this delayed value.")
 
     def _fmt(v):
         return "—" if v is None else f"₹{float(v):,.2f}"
@@ -581,162 +580,7 @@ with st.sidebar:
 
 snap, snap_as_of = load_snap("remote" if st.session_state.get("use_remote") else "local")
 
-_FLOW_NUM = ["strike", "dte", "ltp", "chg_pct", "oi", "oi_chg_day",
-             "oi_chg_day_pct", "volume", "vol_oi", "notional", "iv", "delta",
-             "gamma", "vega", "d5_oi", "d10_oi", "d15_oi", "d5_price_pct",
-             "d10_price_pct", "d15_price_pct", "d5_iv", "d10_iv", "d15_iv",
-             "d5_vol", "d10_vol", "d15_vol", "spread_pct", "forward"]
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def _load_options_scan():
-    return options_db.load_scan()
-
-
-def _build_up_emoji(label):
-    return {"Long Buildup": "🟢 Long Buildup", "Short Buildup": "🔴 Short Buildup",
-            "Short Covering": "🟡 Short Covering", "Long Unwinding": "🟠 Long Unwinding",
-            }.get(label, label or "—")
-
-
-@st.fragment(run_every="30s")
-def _render_options_flow():
-    if not options_db.configured():
-        st.info("Options-flow scan isn't configured yet (Supabase creds unset).")
-        return
-    df = _load_options_scan()
-    if df is None or df.empty:
-        st.warning("No options-scan data yet. The collector writes during market "
-                   "hours (09:15–15:31 IST); check back once it has run a few minutes.")
-        return
-    for c in _FLOW_NUM:
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-    as_of = pd.to_datetime(df.get("as_of"), errors="coerce").max()
-    # keep only the latest snapshot — ignore any stale rows (rolled-off expiries)
-    if pd.notna(as_of):
-        df = df[pd.to_datetime(df["as_of"], errors="coerce")
-                >= as_of - pd.Timedelta(minutes=10)].copy()
-    stamp = f"{as_of:%d %b %H:%M}" if pd.notna(as_of) else "—"
-    st.caption(f"Live options flow • **{len(df)}** contracts • as of **{stamp} IST** "
-               "• auto-refreshes ~30s")
-
-    view = st.radio("Scan", ["Volume surge", "OI build-up", "OI unwinding",
-                             "Price movers", "IV jump", "ATM Call vs Put",
-                             "Strike ladder"],
-                    horizontal=True, key="flow_view")
-    c1, c2, c3 = st.columns([2, 1, 1])
-    unders = sorted(df["underlying"].dropna().unique())
-    pick = c1.multiselect("Underlying", unders, default=[], key="flow_under")
-    side = c2.radio("Side", ["All", "CE", "PE"], horizontal=True, key="flow_side")
-    win = c3.radio("Window", ["5m", "10m", "15m"], horizontal=True, key="flow_win")
-    w = win[:-1]
-    oi_c, px_c, iv_c, vol_c = f"d{w}_oi", f"d{w}_price_pct", f"d{w}_iv", f"d{w}_vol"
-
-    d = df.copy()
-    if pick:
-        d = d[d["underlying"].isin(pick)]
-    if side != "All":
-        d = d[d["kind"] == side]
-    if d.empty:
-        st.warning("Nothing matches those filters.")
-        return
-
-    if view == "ATM Call vs Put":
-        near = d[(d["forward"] > 0) &
-                 ((d["strike"] - d["forward"]).abs() / d["forward"] <= 0.02)]
-        if near.empty:
-            st.warning("No near-ATM contracts in view.")
-            return
-        agg = (near.groupby(["underlying", "kind"])
-               .agg(oi=("oi", "sum"), vol=(vol_c, "sum"),
-                    oi_chg=("oi_chg_day", "sum"), iv=("iv", "mean")).reset_index())
-        piv = agg.pivot(index="underlying", columns="kind").fillna(0)
-        piv.columns = [f"{k.upper()} {a}" for a, k in piv.columns]
-        if "PE oi" in piv and "CE oi" in piv:
-            piv["PCR"] = (piv["PE oi"] / piv["CE oi"].replace(0, pd.NA)).round(2)
-        for base in ("vol", "oi_chg"):
-            ce, pe = f"CE {base}", f"PE {base}"
-            if ce in piv and pe in piv:
-                piv[f"{base} CE-PE"] = piv[ce] - piv[pe]
-        if "vol CE-PE" in piv.columns:
-            piv = piv.sort_values("vol CE-PE", key=lambda s: s.abs(), ascending=False)
-        st.caption(f"Near-ATM (±2%) {win} activity per underlying • **PCR** = PE OI ÷ "
-                   "CE OI (>1 = put-heavy) • CE-PE positive = calls busier.")
-        st.dataframe(piv.round(1), use_container_width=True)
-        return
-
-    if view == "Strike ladder":
-        u = pick[0] if pick else "NIFTY"
-        if len(pick) > 1:
-            st.info(f"Strike ladder shows one underlying — using **{u}**.")
-        ch = d[d["underlying"] == u].copy()
-        if ch.empty:
-            st.warning(f"No contracts for {u} in view.")
-            return
-        keep = ["strike", "ltp", "iv", oi_c, vol_c]
-        ce = ch[ch["kind"] == "CE"][keep].add_prefix("CE ")
-        pe = ch[ch["kind"] == "PE"][keep].add_prefix("PE ")
-        lad = ce.merge(pe, left_on="CE strike", right_on="PE strike", how="outer")
-        lad["Strike"] = lad["CE strike"].fillna(lad["PE strike"])
-        lad = lad.sort_values("Strike", ascending=False)
-        fwd = ch["forward"].dropna().iloc[0] if ch["forward"].notna().any() else None
-        show = lad[[f"CE {oi_c}", f"CE {vol_c}", "CE iv", "CE ltp", "Strike",
-                    "PE ltp", "PE iv", f"PE {vol_c}", f"PE {oi_c}"]].rename(columns={
-            f"CE {oi_c}": f"CE ΔOI {win}", f"CE {vol_c}": f"CE Vol {win}",
-            "CE iv": "CE IV", "CE ltp": "CE LTP", "PE ltp": "PE LTP",
-            "PE iv": "PE IV", f"PE {vol_c}": f"PE Vol {win}",
-            f"PE {oi_c}": f"PE ΔOI {win}"})
-        cap = f"**{u}** strike ladder — calls (left) vs puts (right)"
-        if fwd:
-            cap += f" • forward ≈ **{fwd:g}** (ATM)"
-        st.caption(cap + f" • ΔOI / Vol are the {win} change — see where flow "
-                   "concentrates across strikes.")
-        st.dataframe(show, use_container_width=True, hide_index=True)
-        return
-
-    if view == "Volume surge":
-        d = d.sort_values(vol_c, ascending=False, na_position="last")
-    elif view == "OI build-up":
-        d = d.sort_values("oi_chg_day", ascending=False, na_position="last")
-    elif view == "OI unwinding":
-        d = d.sort_values("oi_chg_day", ascending=True, na_position="last")
-    elif view == "Price movers":
-        d = d.reindex(d[px_c].abs().sort_values(ascending=False,
-                                                na_position="last").index)
-    elif view == "IV jump":
-        d = d.reindex(d[iv_c].abs().sort_values(ascending=False,
-                                                na_position="last").index)
-
-    d = d.head(100).copy()
-    d["Contract"] = d["underlying"] + " " + d["strike"].map(
-        lambda x: f"{x:g}") + " " + d["kind"] + "  " + d["dte"].map(
-        lambda x: f"{int(x)}d" if pd.notna(x) else "")
-    d["Build-up"] = d["buildup"].map(_build_up_emoji)
-    show = d[["Contract", "ltp", "chg_pct", oi_c, "oi_chg_day", vol_c, "vol_oi",
-              "iv", iv_c, "delta", "Build-up", "spread_pct"]].rename(columns={
-        "ltp": "LTP", "chg_pct": "Chg%", oi_c: f"ΔOI {win}",
-        "oi_chg_day": "ΔOI day", vol_c: f"Vol {win}", "vol_oi": "Vol÷OI",
-        "iv": "IV%", iv_c: f"ΔIV {win}", "delta": "δ", "spread_pct": "Spread%"})
-    st.dataframe(show, use_container_width=True, hide_index=True,
-                 column_config={
-                     "LTP": st.column_config.NumberColumn(format="%.2f"),
-                     "Chg%": st.column_config.NumberColumn(format="%.1f%%"),
-                     f"ΔOI {win}": st.column_config.NumberColumn(format="%d"),
-                     "ΔOI day": st.column_config.NumberColumn(format="%d"),
-                     f"Vol {win}": st.column_config.NumberColumn(format="%d"),
-                     "Vol÷OI": st.column_config.NumberColumn(format="%.2f"),
-                     "IV%": st.column_config.NumberColumn(format="%.1f"),
-                     f"ΔIV {win}": st.column_config.NumberColumn(format="%.1f"),
-                     "δ": st.column_config.NumberColumn(format="%.2f"),
-                     "Spread%": st.column_config.NumberColumn(format="%.1f"),
-                 })
-    st.caption("Top 100 by the selected scan. ΔOI/ΔIV/Vol are the change over the "
-               "chosen window; ΔOI day is vs the day-open.")
-
-
-tab_screen, tab_alerts, tab_flow = st.tabs(
-    ["📈 Screener", "🔔 Price Alerts", "📊 Options Flow"])
+tab_screen, tab_alerts = st.tabs(["📈 Screener", "🔔 Price Alerts"])
 
 with tab_screen:
     # F&O (Filter 1) + Qty+Circuit (Filter 2) can never both be true — F&O stocks
@@ -834,6 +678,3 @@ with tab_screen:
 
 with tab_alerts:
     _render_alerts_tab(snap)
-
-with tab_flow:
-    _render_options_flow()

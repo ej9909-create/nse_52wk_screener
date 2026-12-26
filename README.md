@@ -157,6 +157,33 @@ in-app with **↻ Reload snapshot** after a rebuild.
 
 ---
 
+## Price alerts and scheduled jobs (no VM needed)
+`check-alerts` compares live prices with the active alerts and sends crossings to
+Telegram. `update-daily` refreshes prices after the close. Both are started by
+cron-job.org, because GitHub's own schedules run late or get skipped.
+
+Repo secrets: `ANGEL_*`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`,
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. Test them with **Actions ▸ check-alerts ▸
+Run workflow** and tick *test*.
+
+cron-job.org jobs (timezone Asia/Kolkata, Monday to Friday):
+
+| Job | Minutes | Hours | Workflow file |
+|---|---|---|---|
+| Price alerts | every 5 | 9-15 | `check-alerts.yml` |
+| Daily prices | 5 | 16 | `update-daily.yml` |
+
+Runs outside 09:15-15:45 IST exit without checking. For both jobs:
+- URL: `https://api.github.com/repos/ej9909-create/nse_52wk_screener/actions/workflows/<file>/dispatches`
+- Method `POST`, body `{"ref":"main"}`
+- Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`,
+  `Content-Type: application/json`
+- Token: fine-grained, this repo only, **Actions: Read and write**
+
+Don't also run the VM's `alerter` or `nse-update` timers, or work is done twice.
+
+---
+
 ## Refreshing the NSE symbol list
 The bundled universe (`data/nse_equity_list.csv`) changes only when NSE adds/removes
 listings. To refresh it (run from an **India IP** — NSE blocks most cloud IPs):

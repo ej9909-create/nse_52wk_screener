@@ -1,8 +1,7 @@
 """Supabase access for the price-alert features in the screener.
 
 Self-contained on purpose: the screener deploys separately (Streamlit Cloud)
-from the alerter (GCP VM), so it carries its own copy of the DB layer rather
-than importing the alerter's. Mirrors stock_price_alerter/db.py.
+from check_alerts.py (GitHub Actions), which reads and updates the same table.
 
 Config is read from st.secrets first (Streamlit Cloud), then environment vars
 (local dev). Degrades gracefully — if Supabase isn't configured or the package
@@ -84,9 +83,13 @@ def set_active(alert_id: int, active: bool) -> None:
 
 def rearm(alert_id: int) -> None:
     """Re-activate an alert and clear its trigger stamp, so it watches again.
-    Used to resume a paused alert or re-arm one that already fired (one-shot)."""
+    Used to resume a paused alert or re-arm one that already fired (one-shot).
+    Clearing the saved sides makes the next check take a fresh baseline, so a
+    crossing that happened while it was off doesn't fire."""
     _get_client().table("alerts").update(
-        {"active": True, "last_alert_at": None}).eq("id", alert_id).execute()
+        {"active": True, "last_alert_at": None,
+         "last_side_upper": None, "last_side_lower": None}
+    ).eq("id", alert_id).execute()
 
 
 def delete_alert(alert_id: int) -> None:
