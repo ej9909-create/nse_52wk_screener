@@ -138,15 +138,14 @@ def main():
                     resplit += 1
                 continue
 
-            # incremental: push new days onto the frontier
-            fr = F.decode_frontier(row.get("Frontier", ""))
+            # merge all recent highs, not just those after LastDate: Angel only
+            # adds the latest day, so days missed in an outage sit before it
             highs = rec["High"].dropna()
-            highs = highs[(highs > 0) & (highs.index > last_date)]
-            for dt, h in zip(highs.index, highs.values):
-                h = float(h)
-                while fr and fr[-1][1] <= h:
-                    fr.pop()
-                fr.append((pd.Timestamp(dt).date().isoformat(), round(h, 2)))
+            highs = highs[highs > 0]
+            fr = F.merge_highs(
+                F.decode_frontier(row.get("Frontier", "")),
+                [(pd.Timestamp(dt).date().isoformat(), round(float(h), 2))
+                 for dt, h in highs.items()])
             ath_p, ath_d = F.ath(fr)
 
             close = rec["Close"].dropna()

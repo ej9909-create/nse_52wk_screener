@@ -12,6 +12,9 @@ that crosses and comes back between two passes is not.
 The repo is public, so its Actions logs are too: log counts and alert ids only,
 never symbols, levels or credentials.
 
+Prices come from Angel. Symbols Angel can't supply fall back to Yahoo, which can run
+about 15 minutes late; those messages say so.
+
 Env (GitHub secrets): ANGEL_* (as update_angel.py), SUPABASE_URL,
 SUPABASE_SERVICE_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 """
@@ -20,6 +23,7 @@ import os
 import sys
 from datetime import datetime, time as dtime, timezone
 
+import pandas as pd
 import requests
 
 import update_angel as angel
@@ -27,7 +31,7 @@ import update_angel as angel
 IST = angel.IST
 # A little past the 15:30 close, so a delayed last run still counts.
 OPEN, CLOSE = dtime(9, 15), dtime(15, 45)
-LOGIN_WAITS = (10, 10)   # short: the next run is only 5 minutes away
+LOGIN_WAITS = (5,)   # short: Yahoo is the fallback
 
 
 def market_window(now) -> bool:
@@ -49,11 +53,14 @@ def evaluate(alert: dict, price: float):
     return fired, sides
 
 
-def message(alert: dict, direction: str, level: float, price: float, now) -> str:
+def message(alert: dict, direction: str, level: float, price: float, now,
+            delayed: bool = False) -> str:
     arrow = "🔺" if direction == "ABOVE" else "🔻"
     text = (f"{arrow} <b>{html.escape(alert['symbol'])}</b> crossed "
             f"<b>{direction}</b> ₹{level:,.2f}\n"
             f"Now ₹{price:,.2f}  ·  {now:%d %b %H:%M} IST")
+    if delayed:
+        text += "\nBackup price source, may be about 15 min late"
     if alert.get("note"):
         text += f"\n<i>{html.escape(alert['note'])}</i>"
     return text
@@ -96,7 +103,48 @@ def tokens_for(alerts: list[dict]) -> dict[str, str]:
     return known
 
 
-def process(alerts: list[dict], quotes: dict, now) -> tuple[int, int, int]:
+def angel_quotes(alerts: list[dict]) -> dict:
+    """symbol -> (high, price, trade date); empty if Angel is unusable."""
+    try:
+        obj = angel.login(LOGIN_WAITS)
+        tokens = tokens_for(alerts)
+        return angel.fetch_quotes(obj, tokens, "") if tokens else {}
+    except (Exception, SystemExit) as e:   # login() exits when it gives up
+        print(f"Angel unavailable: {type(e).__name__}", file=sys.stderr)
+        return {}
+
+
+def yahoo_quotes(symbols: list[str]) -> dict:
+    """Same shape as angel_quotes, from Yahoo's latest one-minute bars."""
+    import logging
+    import yfinance as yf
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # it logs symbols
+    out = {}
+    try:
+        data = yf.download([s + ".NS" for s in symbols], period="1d", interval="1m",
+                           group_by="ticker", auto_adjust=False, threads=6,
+                           progress=False)
+    except Exception as e:
+        print(f"Yahoo unavailable: {type(e).__name__}", file=sys.stderr)
+        return out
+    if data is None or data.empty:
+        return out
+    for s in symbols:
+        try:
+            bars = (data[s + ".NS"] if isinstance(data.columns, pd.MultiIndex)
+                    else data).dropna(subset=["Close"])
+        except KeyError:
+            continue
+        if bars.empty:
+            continue
+        ts = bars.index[-1]
+        ts = ts.tz_convert(IST) if ts.tzinfo else ts.tz_localize("UTC").tz_convert(IST)
+        out[s] = (round(float(bars["High"].max()), 2),
+                  round(float(bars["Close"].iloc[-1]), 2), ts.date().isoformat())
+    return out
+
+
+def process(alerts: list[dict], quotes: dict, now, delayed=frozenset()) -> tuple[int, int, int]:
     """Returns (checked, fired, failed)."""
     checked = fired_n = failed = 0
     today = now.strftime("%Y-%m-%d")
@@ -109,7 +157,8 @@ def process(alerts: list[dict], quotes: dict, now) -> tuple[int, int, int]:
         fired, sides = evaluate(a, price)
         try:
             if fired:
-                send_telegram(message(a, *fired, price, now))
+                send_telegram(message(a, *fired, price, now,
+                                      a["symbol"] in delayed))
                 fired_n += 1
                 # Sides are cleared so that re-arming starts from a new baseline.
                 update_alert(a["id"], {
@@ -141,11 +190,12 @@ def main():
         return
     for a in alerts:
         a["symbol"] = str(a["symbol"]).strip().upper()
-    obj = angel.login(LOGIN_WAITS)
-    tokens = tokens_for(alerts)
-    quotes = angel.fetch_quotes(obj, tokens, "") if tokens else {}
-    checked, fired, failed = process(alerts, quotes, now)
-    print(f"active {len(alerts)} | checked {checked} | fired {fired} | failed {failed}")
+    quotes = angel_quotes(alerts)
+    missing = sorted({a["symbol"] for a in alerts} - set(quotes))
+    backup = yahoo_quotes(missing) if missing else {}
+    quotes.update(backup)
+    checked, fired, failed = process(alerts, quotes, now, frozenset(backup))
+    print(f"active {len(alerts)} | from Yahoo {len(backup)} | checked {checked} | fired {fired} | failed {failed}")
     if failed or not quotes:
         sys.exit(1)
 

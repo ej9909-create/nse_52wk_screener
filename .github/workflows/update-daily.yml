@@ -35,6 +35,8 @@ jobs:
         run: pip install -r requirements-bands.txt
 
       - name: Angel same-day append
+        id: angel
+        continue-on-error: true      # Yahoo below is the fallback
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
@@ -46,6 +48,17 @@ jobs:
             exit 0
           fi
           python update_angel.py
+
+      - name: Yahoo fallback
+        id: yahoo
+        if: steps.angel.outcome == 'failure'
+        run: |
+          pip install -q -r requirements-snapshot.txt
+          git checkout -- data/screener_snapshot.csv
+          python update_history.py
+          # the date most stocks are at, not the newest one
+          echo "as_of=$(python -c 'import pandas as pd; print(pd.read_csv("data/screener_snapshot.csv").LastDate.mode()[0])')" >> "$GITHUB_OUTPUT"
+          echo "today=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
 
       - name: Commit snapshot
         run: |
@@ -60,6 +73,20 @@ jobs:
             git push
             echo "committed same-day snapshot"
           fi
+
+      - name: Tell Telegram if Yahoo doesn't have today's prices
+        if: steps.angel.outcome == 'failure' && steps.yahoo.outputs.as_of != steps.yahoo.outputs.today
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEXT: |-
+            ⚠️ NSE screener: Angel One couldn't be used and Yahoo has no prices for today, so the app shows ${{ steps.yahoo.outputs.as_of }}. This is normal on a market holiday.
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -sS --fail -o /dev/null --max-time 20 --retry 2 \
+            "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=$TEXT"
 
       - name: Warn on Telegram if the update failed
         if: failure()

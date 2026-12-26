@@ -44,6 +44,15 @@ def compute_frontier(high_series: pd.Series) -> list[tuple[str, float]]:
     return cands
 
 
+def merge_highs(frontier: list[tuple[str, float]],
+                highs: list[tuple[str, float]]) -> list[tuple[str, float]]:
+    """Add daily highs of any date, including days missed earlier. A date already
+    in the frontier keeps its stored price."""
+    by_date = {**dict(highs), **dict(frontier)}
+    dates = sorted(by_date)
+    return compute_frontier(pd.Series([by_date[d] for d in dates], index=dates))
+
+
 def encode_frontier(frontier: list[tuple[str, float]]) -> str:
     """'2015-03-04:1234.5|2020-01-06:1611.8|…' (oldest→newest)."""
     return SEP.join(f"{d}{KV}{p:g}" for d, p in frontier)

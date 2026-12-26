@@ -180,6 +180,9 @@ Runs outside 09:15-15:45 IST exit without checking. For both jobs:
   `Content-Type: application/json`
 - Token: fine-grained, this repo only, **Actions: Read and write**
 
+Both jobs use Angel One first and fall back to Yahoo. Yahoo's live prices can be about
+15 minutes late, and its closing prices can arrive a day late.
+
 Don't also run the VM's `alerter` or `nse-update` timers, or work is done twice.
 
 ---
